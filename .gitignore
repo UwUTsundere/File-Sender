@@ -1,5 +1,7 @@
 bin/
 obj/
+**/build/
+**/*.apk
 *.user
 *.jks
 *.keystore

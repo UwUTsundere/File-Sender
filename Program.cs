@@ -2,7 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
-using System.Diagnostics;
+using System.Collections.Concurrent;
 
 namespace FileSender;
 
@@ -30,10 +30,10 @@ sealed class MainForm : Form
     string? selectedFile;
     string sessionId = "";
     DateTime startedAt;
-    readonly Dictionary<string, PeerState> peerState = new();
-    readonly Dictionary<string, Offer> currentOffers = new();
+    readonly ConcurrentDictionary<string, PeerState> peerState = new();
+    readonly ConcurrentDictionary<string, Offer> currentOffers = new();
     UdpClient? udp;
-    HttpListener? listener;
+    TcpListener? listener;
     CancellationTokenSource? active;
     System.Windows.Forms.Timer poll = new() { Interval = 500 };
 
@@ -85,7 +85,7 @@ sealed class MainForm : Form
         shareButton.Text = "Stop sharing"; pickButton.Enabled = false;
         try
         {
-            listener = new HttpListener(); listener.Prefixes.Add($"http://+:{HttpPort}/"); listener.Start();
+            listener = new TcpListener(IPAddress.Any, HttpPort); listener.Start();
             _ = ServeHttp(active.Token);
         }
         catch (Exception ex) { StopSharing(); MessageBox.Show(this, $"Could not open the local transfer port. Check Windows Firewall settings.\n\n{ex.Message}", "File Sender"); return; }
@@ -95,43 +95,60 @@ sealed class MainForm : Form
 
     async Task ServeHttp(CancellationToken token)
     {
-        while (!token.IsCancellationRequested && listener is { IsListening: true })
+        while (!token.IsCancellationRequested && listener is not null)
         {
-            HttpListenerContext ctx;
-            try { ctx = await listener.GetContextAsync(); } catch { break; }
-            _ = Task.Run(async () => await HandleRequest(ctx), token);
+            TcpClient client;
+            try { client = await listener.AcceptTcpClientAsync(token); } catch { break; }
+            _ = Task.Run(async () => await HandleRequest(client), token);
         }
     }
 
-    async Task HandleRequest(HttpListenerContext ctx)
+    async Task HandleRequest(TcpClient client)
     {
-        try
+        using (client)
         {
-            var q = ctx.Request.QueryString; var action = q["action"] ?? ""; var peerId = q["device"] ?? "unknown";
-            if (action == "download" && q["session"] == sessionId && selectedFile is not null)
+            try
             {
-                var name = Path.GetFileName(selectedFile); var info = new FileInfo(selectedFile);
-                ctx.Response.ContentType = "application/octet-stream"; ctx.Response.ContentLength64 = info.Length;
-                ctx.Response.Headers.Add("Content-Disposition", $"attachment; filename*=UTF-8''{Uri.EscapeDataString(name)}");
-                using var input = File.OpenRead(selectedFile); await input.CopyToAsync(ctx.Response.OutputStream);
-                RegisterPeer(peerId, $"{peerId} — downloaded {name}", true);
+                using var stream = client.GetStream(); using var reader = new StreamReader(stream, Encoding.ASCII, false, 1024, true);
+                var request = await reader.ReadLineAsync(); if (request is null) return;
+                string? header; do { header = await reader.ReadLineAsync(); } while (!String.IsNullOrEmpty(header));
+                var path = request.Split(' ', StringSplitOptions.RemoveEmptyEntries).ElementAtOrDefault(1) ?? "/";
+                var query = path.Contains('?') ? path[(path.IndexOf('?') + 1)..] : "";
+                var action = QueryValue(query, "action"); var peerId = QueryValue(query, "device");
+                if (action == "download" && QueryValue(query, "session") == sessionId && selectedFile is not null)
+                {
+                    var name = Path.GetFileName(selectedFile); var info = new FileInfo(selectedFile);
+                    var response = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {info.Length}\r\nContent-Disposition: attachment; filename*=UTF-8''{Uri.EscapeDataString(name)}\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(response); using var input = File.OpenRead(selectedFile); await input.CopyToAsync(stream);
+                    RegisterPeer(peerId, $"{peerId} — downloaded {name}", true);
+                }
+                else if (action == "ack" && QueryValue(query, "session") == sessionId)
+                {
+                    RegisterPeer(peerId, $"{peerId} — downloaded", true); await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"u8.ToArray());
+                }
+                else if (action == "ping" && QueryValue(query, "session") == sessionId)
+                {
+                    RegisterPeer(peerId, $"{peerId} — connected", false); await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"u8.ToArray());
+                }
+                else await stream.WriteAsync("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray());
             }
-            else if (action == "ack" && q["session"] == sessionId)
-            {
-                RegisterPeer(peerId, $"{peerId} — downloaded", true); ctx.Response.ContentLength64 = 2; await ctx.Response.OutputStream.WriteAsync("OK"u8.ToArray());
-            }
-            else if (action == "ping" && q["session"] == sessionId)
-            {
-                RegisterPeer(peerId, $"{peerId} — connected", false); ctx.Response.ContentLength64 = 2; await ctx.Response.OutputStream.WriteAsync("OK"u8.ToArray());
-            }
+            catch { }
         }
-        catch { }
-        finally { try { ctx.Response.Close(); } catch { } }
+    }
+
+    static string QueryValue(string query, string key)
+    {
+        foreach (var item in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var pair = item.Split('=', 2); if (Uri.UnescapeDataString(pair[0].Replace('+', ' ')) == key)
+                return pair.Length > 1 ? Uri.UnescapeDataString(pair[1].Replace('+', ' ')) : "";
+        }
+        return "";
     }
 
     void RegisterPeer(string id, string label, bool downloaded)
     {
-        if (!peerState.TryGetValue(id, out var item)) { item = new PeerState(id); peerState[id] = item; }
+        var item = peerState.GetOrAdd(id, key => new PeerState(key));
         item.LastSeen = DateTime.UtcNow; item.Downloaded |= downloaded;
         BeginInvoke(() =>
         {
@@ -153,7 +170,7 @@ sealed class MainForm : Form
     {
         if (active is null) return;
         active.Cancel(); active.Dispose(); active = null;
-        try { listener?.Stop(); listener?.Close(); } catch { } listener = null;
+        try { listener?.Stop(); } catch { } listener = null;
         shareButton.Text = "Start sharing"; pickButton.Enabled = true;
         sendInfo.Text = selectedFile is null ? "Choose a file to share with devices running File Sender on this network." : $"Ready to share: {Path.GetFileName(selectedFile)}";
     }
@@ -171,7 +188,7 @@ sealed class MainForm : Form
                 await udp.SendAsync(hello, new IPEndPoint(IPAddress.Broadcast, DiscoveryPort));
             }
             var old = currentOffers.Values.Where(o => DateTime.UtcNow - o.Seen > TimeSpan.FromSeconds(8)).Select(o => o.Session).ToArray();
-            foreach (var id in old) currentOffers.Remove(id);
+            foreach (var id in old) currentOffers.TryRemove(id, out _);
             if (offers.InvokeRequired) offers.BeginInvoke(() => RefreshOffers()); else RefreshOffers();
         }
         catch { }
@@ -224,7 +241,7 @@ sealed class MainForm : Form
     }
 
     static string FormatSize(long n) => n < 1024 ? $"{n} B" : n < 1048576 ? $"{n / 1024d:0.#} KB" : n < 1073741824 ? $"{n / 1048576d:0.#} MB" : $"{n / 1073741824d:0.##} GB";
-    sealed class PeerState(string id) { public string Id = id; public DateTime LastSeen; public bool Downloaded; }
+    sealed class PeerState(string id) { public string Id = id; public DateTime LastSeen; public volatile bool Downloaded; }
     sealed class Offer(string protocol, string session, string device, string name, long size, int port)
     {
         public string Protocol { get; set; } = protocol; public string Session { get; set; } = session; public string Device { get; set; } = device;

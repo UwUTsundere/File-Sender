@@ -1,6 +1,6 @@
 package com.filesender;
 
-import android.app.*;import android.os.*;import android.content.*;import android.net.wifi.WifiManager;import android.view.*;import android.widget.*;import android.graphics.Color;import android.database.Cursor;import android.provider.OpenableColumns;
+import android.app.*;import android.os.*;import android.content.*;import android.net.Uri;import android.net.wifi.WifiManager;import android.view.*;import android.widget.*;import android.graphics.Color;import android.database.Cursor;import android.provider.OpenableColumns;
 import java.io.*;import java.net.*;import java.nio.charset.StandardCharsets;import java.util.*;import java.util.concurrent.*;
 
 public class MainActivity extends Activity {

@@ -9,11 +9,12 @@ $work = Join-Path $PSScriptRoot 'build'
 if (Test-Path $work) { Remove-Item -Recurse -Force -LiteralPath $work }
 New-Item -ItemType Directory -Force -Path (Join-Path $work 'classes'),(Join-Path $work 'dex') | Out-Null
 $java = Join-Path $PSScriptRoot 'MainActivity.java'
-& javac -source 8 -target 8 -bootclasspath $androidJar -d (Join-Path $work 'classes') $java
+& javac --release 8 -classpath $androidJar -d (Join-Path $work 'classes') $java
 if ($LASTEXITCODE -ne 0) { throw 'javac failed.' }
 & (Join-Path $bt 'aapt2.exe') link --manifest (Join-Path $PSScriptRoot 'AndroidManifest.xml') -I $androidJar --min-sdk-version 23 --target-sdk-version 28 -o (Join-Path $work 'unsigned.apk')
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 failed.' }
-& (Join-Path $bt 'd8.bat') --lib $androidJar --min-api 23 --output (Join-Path $work 'dex') (Join-Path $work 'classes')
+$classFiles = Get-ChildItem -LiteralPath (Join-Path $work 'classes') -Filter '*.class' -Recurse | ForEach-Object { $_.FullName }
+& (Join-Path $bt 'd8.bat') --lib $androidJar --min-api 23 --output (Join-Path $work 'dex') $classFiles
 if ($LASTEXITCODE -ne 0) { throw 'D8 failed.' }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::Open((Join-Path $work 'unsigned.apk'),[System.IO.Compression.ZipArchiveMode]::Update)
